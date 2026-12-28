@@ -5,6 +5,7 @@ from pgvector import Vector
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
+from rag_docs_api.config import settings
 from rag_docs_api.database import pool
 from rag_docs_api.exceptions import (
     AppError,
@@ -26,13 +27,12 @@ class RetrievedChunk:
 
 
 async def existe_hash(content_hash: str) -> bool:
-    async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT 1 FROM documents WHERE content_hash = %s",
-                (content_hash,),
-            )
-            return await cur.fetchone() is not None
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "SELECT 1 FROM documents WHERE content_hash = %s",
+            (content_hash,),
+        )
+        return await cur.fetchone() is not None
 
 
 async def guardar_documento_con_chunks(
@@ -46,46 +46,45 @@ async def guardar_documento_con_chunks(
 
     async with pool.connection() as conn:
         try:
-            async with conn.transaction():
-                async with conn.cursor(row_factory=dict_row) as cur:
-                    await cur.execute(
-                        """
-                        INSERT INTO documents (
-                            id, filename, content_type, content_hash, total_chunks
-                        )
-                        VALUES (%s, %s, %s, %s, %s)
-                        RETURNING id, filename, content_type, total_chunks, created_at
-                        """,
-                        (document_id, filename, content_type,
-                         content_hash, len(chunks)),
+            async with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO documents (
+                        id, filename, content_type, content_hash, total_chunks
                     )
-                    doc_row = await cur.fetchone()
-                    if doc_row is None:
-                        raise AppError(
-                            detalle_interno="INSERT documents no devolvió fila")
-
-                    chunk_rows = []
-                    for chunk, embedding in zip(chunks, embeddings, strict=True):
-                        chunk_rows.append(
-                            (
-                                uuid4(),
-                                document_id,
-                                chunk.chunk_index,
-                                chunk.content,
-                                chunk.token_count,
-                                Vector(embedding),
-                            )
-                        )
-
-                    await cur.executemany(
-                        """
-                        INSERT INTO chunks (
-                            id, document_id, chunk_index, content, token_count, embedding
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        """,
-                        chunk_rows,
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id, filename, content_type, total_chunks, created_at
+                    """,
+                    (document_id, filename, content_type, content_hash, len(chunks)),
+                )
+                doc_row = await cur.fetchone()
+                if doc_row is None:
+                    raise AppError(
+                        detalle_interno="INSERT documents no devolvió fila"
                     )
+
+                chunk_rows = []
+                for chunk, embedding in zip(chunks, embeddings, strict=True):
+                    chunk_rows.append(
+                        (
+                            uuid4(),
+                            document_id,
+                            chunk.chunk_index,
+                            chunk.content,
+                            chunk.token_count,
+                            Vector(embedding),
+                        )
+                    )
+
+                await cur.executemany(
+                    """
+                    INSERT INTO chunks (
+                        id, document_id, chunk_index, content, token_count, embedding
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    chunk_rows,
+                )
         except UniqueViolation as exc:
             raise DocumentoDuplicadoError(
                 detalle_interno=f"Hash duplicado: {content_hash}"
@@ -94,17 +93,19 @@ async def guardar_documento_con_chunks(
     return DocumentResponse(**doc_row)
 
 
-async def listar_documentos() -> list[DocumentResponse]:
-    async with pool.connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                SELECT id, filename, content_type, total_chunks, created_at
-                FROM documents
-                ORDER BY created_at DESC
-                """
-            )
-            rows = await cur.fetchall()
+async def listar_documentos(limit: int | None = None) -> list[DocumentResponse]:
+    tope = limit if limit is not None else settings.max_documents_list
+    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id, filename, content_type, total_chunks, created_at
+            FROM documents
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (tope,),
+        )
+        rows = await cur.fetchall()
 
     documentos: list[DocumentResponse] = []
     for row in rows:
@@ -113,17 +114,16 @@ async def listar_documentos() -> list[DocumentResponse]:
 
 
 async def eliminar_documento(document_id: UUID) -> None:
-    async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "DELETE FROM documents WHERE id = %s RETURNING id",
-                (document_id,),
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "DELETE FROM documents WHERE id = %s RETURNING id",
+            (document_id,),
+        )
+        deleted = await cur.fetchone()
+        if deleted is None:
+            raise DocumentoNoEncontradoError(
+                detalle_interno=f"Documento no encontrado: {document_id}"
             )
-            deleted = await cur.fetchone()
-            if deleted is None:
-                raise DocumentoNoEncontradoError(
-                    detalle_interno=f"Documento no encontrado: {document_id}"
-                )
 
 
 async def buscar_chunks_hibrido(
@@ -194,10 +194,9 @@ async def buscar_chunks_hibrido(
     if document_id is not None:
         params["document_id"] = document_id
 
-    async with pool.connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(sql, params)
-            rows = await cur.fetchall()
+    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(sql, params)
+        rows = await cur.fetchall()
 
     resultados: list[RetrievedChunk] = []
     for row in rows:

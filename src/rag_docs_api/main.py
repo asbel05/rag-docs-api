@@ -2,9 +2,13 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from psycopg import OperationalError
 
 from rag_docs_api.database import pool
-from rag_docs_api.exceptions import register_exception_handlers
+from rag_docs_api.exceptions import (
+    BaseDatosNoDisponibleError,
+    register_exception_handlers,
+)
 from rag_docs_api.routers.ask import router as ask_router
 from rag_docs_api.routers.documents import router as documents_router
 
@@ -32,6 +36,10 @@ app.include_router(ask_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    async with pool.connection() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT 1")
+    try:
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT 1")
+    except OperationalError as exc:
+        raise BaseDatosNoDisponibleError(str(exc)) from exc
+
     return {"status": "ok", "database": "ok"}
