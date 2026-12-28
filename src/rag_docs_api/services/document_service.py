@@ -7,6 +7,7 @@ from rag_docs_api.services.chunking import (
     calcular_hash_sha256,
     dividir_en_chunks,
     extraer_texto,
+    sanitizar_filename,
     validar_archivo,
 )
 from rag_docs_api.services.embeddings import embed_documents
@@ -21,7 +22,8 @@ async def ingestar_documento(
     content_type: str,
     contenido: bytes,
 ) -> DocumentResponse:
-    validar_archivo(filename, len(contenido), settings.max_file_size_mb)
+    nombre_seguro = sanitizar_filename(filename)
+    validar_archivo(nombre_seguro, len(contenido), settings.max_file_size_mb)
 
     content_hash = calcular_hash_sha256(contenido)
     if await existe_hash(content_hash):
@@ -29,12 +31,18 @@ async def ingestar_documento(
             detalle_interno=f"Hash duplicado detectado: {content_hash}"
         )
 
-    texto = await asyncio.to_thread(extraer_texto, filename, contenido)
+    texto = await asyncio.to_thread(
+        extraer_texto,
+        nombre_seguro,
+        contenido,
+        settings.max_pdf_pages,
+    )
     chunks = await asyncio.to_thread(
         dividir_en_chunks,
         texto,
         settings.chunk_size_tokens,
         settings.chunk_overlap_tokens,
+        settings.max_chunks_per_document,
     )
 
     textos_chunks = []
@@ -44,7 +52,7 @@ async def ingestar_documento(
     embeddings = await asyncio.to_thread(embed_documents, textos_chunks)
 
     return await guardar_documento_con_chunks(
-        filename=filename,
+        filename=nombre_seguro,
         content_type=content_type,
         content_hash=content_hash,
         chunks=chunks,

@@ -10,10 +10,13 @@ from pypdf.errors import PdfReadError
 from rag_docs_api.exceptions import (
     ArchivoDemasiadoGrandeError,
     ArchivoNoSoportadoError,
+    DocumentoDemasiadoLargoError,
     DocumentoVacioError,
 )
 
 EXTENSIONES_PERMITIDAS = {".pdf", ".txt", ".md"}
+MAX_FILENAME_LENGTH = 150
+PDF_MAGIC_HEADER = b"%PDF-"
 _encoding = tiktoken.get_encoding("o200k_harmony")
 
 
@@ -28,8 +31,29 @@ def calcular_hash_sha256(contenido: bytes) -> str:
     return hashlib.sha256(contenido).hexdigest()
 
 
+def sanitizar_filename(filename: str) -> str:
+    nombre_base = Path(filename.replace("\\", "/")).name
+    caracteres_limpios: list[str] = []
+    for ch in nombre_base:
+        codigo = ord(ch)
+        if codigo >= 32 and codigo != 127:
+            caracteres_limpios.append(ch)
+
+    limpio = "".join(caracteres_limpios).strip()
+    if len(limpio) <= MAX_FILENAME_LENGTH:
+        return limpio
+
+    ruta = Path(limpio)
+    extension = ruta.suffix
+    max_stem = MAX_FILENAME_LENGTH - len(extension)
+    if max_stem > 0:
+        return f"{ruta.stem[:max_stem]}{extension}"
+    return limpio[:MAX_FILENAME_LENGTH]
+
+
 def validar_archivo(filename: str, size_bytes: int, max_file_size_mb: int) -> str:
-    extension = Path(filename).suffix.lower()
+    nombre_limpio = sanitizar_filename(filename)
+    extension = Path(nombre_limpio).suffix.lower()
     if extension not in EXTENSIONES_PERMITIDAS:
         raise ArchivoNoSoportadoError(
             detalle_interno=f"Extensión: {extension}")
@@ -43,17 +67,35 @@ def validar_archivo(filename: str, size_bytes: int, max_file_size_mb: int) -> st
     return extension
 
 
-def extraer_texto(filename: str, contenido: bytes) -> str:
-    extension = Path(filename).suffix.lower()
+def extraer_texto(
+    filename: str,
+    contenido: bytes,
+    max_pdf_pages: int = 100,
+) -> str:
+    extension = Path(sanitizar_filename(filename)).suffix.lower()
     if extension == ".pdf":
+        if not contenido.lstrip().startswith(PDF_MAGIC_HEADER):
+            raise DocumentoVacioError(
+                detalle_interno=f"Cabecera PDF inválida en {filename}",
+                mensaje_cliente="No se pudo leer el archivo PDF.",
+            )
         try:
             reader = PdfReader(io.BytesIO(contenido))
+            if len(reader.pages) > max_pdf_pages:
+                raise DocumentoDemasiadoLargoError(
+                    detalle_interno=(
+                        f"PDF {filename} tiene {len(reader.pages)} páginas "
+                        f"(máx {max_pdf_pages})"
+                    )
+                )
             paginas = []
             for page in reader.pages:
                 texto_pagina = page.extract_text() or ""
                 if texto_pagina.strip():
                     paginas.append(texto_pagina.strip())
             texto = "\n\n".join(paginas)
+        except DocumentoDemasiadoLargoError:
+            raise
         except (PdfReadError, ValueError) as exc:
             raise DocumentoVacioError(
                 detalle_interno=f"PDF inválido {filename}: {exc}",
@@ -62,7 +104,7 @@ def extraer_texto(filename: str, contenido: bytes) -> str:
     else:
         texto = contenido.decode("utf-8-sig", errors="replace")
 
-    texto_limpio = texto.strip()
+    texto_limpio = texto.replace("\x00", "").strip()
     if not texto_limpio:
         raise DocumentoVacioError(detalle_interno=f"Sin texto en {filename}")
 
@@ -73,6 +115,7 @@ def dividir_en_chunks(
     texto: str,
     chunk_size_tokens: int,
     chunk_overlap_tokens: int,
+    max_chunks: int | None = None,
 ) -> list[ChunkData]:
     if chunk_size_tokens <= 0:
         raise ValueError("chunk_size_tokens debe ser mayor a 0")
@@ -80,7 +123,7 @@ def dividir_en_chunks(
         raise ValueError(
             "chunk_overlap_tokens debe estar entre 0 y chunk_size - 1")
 
-    tokens = _encoding.encode(texto)
+    tokens = _encoding.encode(texto, disallowed_special=())
     if not tokens:
         raise DocumentoVacioError(detalle_interno="Texto sin tokens")
 
@@ -94,6 +137,12 @@ def dividir_en_chunks(
             break
         contenido_chunk = _encoding.decode(ventana).strip()
         if contenido_chunk:
+            if max_chunks is not None and len(chunks) >= max_chunks:
+                raise DocumentoDemasiadoLargoError(
+                    detalle_interno=(
+                        f"El documento excede el límite de {max_chunks} chunks"
+                    )
+                )
             chunks.append(
                 ChunkData(
                     chunk_index=indice,

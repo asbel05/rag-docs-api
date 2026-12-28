@@ -18,6 +18,7 @@ def embed_documents(textos: list[str]) -> list[list[float]]:
     model = get_embedding_model()
     vectores = model.encode(
         textos,
+        batch_size=16,
         normalize_embeddings=True,
         show_progress_bar=False,
     )

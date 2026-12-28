@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     chunk_size_tokens: int = 500
     chunk_overlap_tokens: int = 50
     max_file_size_mb: int = 10
+    max_pdf_pages: int = 100
+    max_chunks_per_document: int = 200
+    max_documents_list: int = 100
 
 
 settings = Settings()
